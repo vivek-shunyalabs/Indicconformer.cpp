@@ -76,6 +76,30 @@ struct ParakeetConfig {
     uint32_t num_languages = 0;           // number of languages (22 for IndicConformer 600m)
     uint32_t num_output_classes = 0;      // classes per-language output projection (e.g. 257)
     std::vector<std::string> language_keys; // language codes: [as, bn, brx, ...]
+    std::vector<uint32_t> tokens_per_lang_array; // tokens per language; empty = uniform 256
+
+    // Compute the global token offset for language `lang_idx` (prefix sum).
+    int lang_offset(int lang_idx) const {
+        if (tokens_per_lang_array.empty()) return lang_idx * 256;
+        int off = 0;
+        for (int i = 0; i < lang_idx && i < (int)tokens_per_lang_array.size(); ++i)
+            off += (int)tokens_per_lang_array[i];
+        return off;
+    }
+    // Number of tokens for language `lang_idx` (256 if uniform).
+    int lang_tokens(int lang_idx) const {
+        if (tokens_per_lang_array.empty()) return 256;
+        if (lang_idx < (int)tokens_per_lang_array.size()) return (int)tokens_per_lang_array[lang_idx];
+        return 256;
+    }
+    // Total vocab size contributed by all languages (sum of tokens_per_lang_array,
+    // or num_languages * 256 if uniform).
+    int lang_vocab_size() const {
+        if (tokens_per_lang_array.empty()) return (int)num_languages * 256;
+        int sum = 0;
+        for (auto t : tokens_per_lang_array) sum += (int)t;
+        return sum;
+    }
 };
 class ModelLoader {
 public:

@@ -188,6 +188,13 @@ bool ModelLoader::load(const std::string& path){
     cfg_.num_languages = kv_u32(gguf_, "indic.num_languages", 0);
     cfg_.num_output_classes = kv_u32(gguf_, "indic.joint.num_output_classes", 0);
     cfg_.language_keys = kv_str_arr(gguf_, "indic.language_keys");
+    // Per-language token counts (absent = uniform 256, which is backward compatible)
+    { cfg_.tokens_per_lang_array.clear();
+      int64_t id = gguf_find_key(gguf_, "indic.tokens_per_lang_array");
+      if(id>=0 && gguf_get_arr_type(gguf_,id)==GGUF_TYPE_INT32){
+          size_t n = gguf_get_arr_n(gguf_,id);
+          const int32_t* a = (const int32_t*)gguf_get_arr_data(gguf_,id);
+          cfg_.tokens_per_lang_array.assign(a, a+n); } }
 
     // durations array (stored as INT32 by the converter)
     { int64_t id = gguf_find_key(gguf_, "parakeet.tdt.durations");

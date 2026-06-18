@@ -3,6 +3,7 @@
 #include "backend.hpp"
 #include "ggml.h"
 #include <cassert>
+#include <cmath>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -41,10 +42,9 @@ void CTCDecoder::forward(const std::vector<float>& enc, int d_model, int T,
     vocab_plus_1 = V;
 
     // For IndicConformer multilingual models, restrict output to target language.
-    // The CTC head outputs all 5633 tokens; we mask to 257 (256 + blank) for
-    // the target language. Output logits are remapped so position k corresponds
-    // to global token lang*256+k (local k becomes global token).
-    const int tokens_per_lang = 256;
+    // The CTC head outputs all global vocab + 1 tokens; we mask non-target tokens
+    // to -inf BEFORE softmax (so the softmax partition function only includes the
+    // target language block + blank, preserving the original model's behavior).
     const bool restrict_to_lang = lang_idx >= 0 && (ml_.config().num_languages > 0);
 
     // Memory budget: weight [d_model, V], input [d_model, T], output [V, T].
@@ -56,6 +56,7 @@ void CTCDecoder::forward(const std::vector<float>& enc, int d_model, int T,
 
     pk::ensure_weights_realized(ml);
 
+    // Raw logits (before softmax/mask) from ggml graph
     bool ok = pk::run_graph(mem_bytes, /*n_threads=*/4,
         [&](ggml_context* ctx) -> ggml_tensor* {
             int64_t xt_ne[2] = {T, d_model};
@@ -70,39 +71,44 @@ void CTCDecoder::forward(const std::vector<float>& enc, int d_model, int T,
             ggml_tensor* xt_t = ggml_cont(ctx, ggml_transpose(ctx, xt));
             ggml_tensor* y = ggml_mul_mat(ctx, W, xt_t);
             y = ggml_add(ctx, y, b);
-
-            if (restrict_to_lang) {
-                // Mask logits: set non-target-language tokens to -inf before softmax.
-                // This is a post-processing step after the graph.
-            }
-
-            ggml_tensor* sm  = ggml_soft_max(ctx, y);
-            ggml_tensor* lsm = ggml_log(ctx, sm);
-            return lsm;
+            return y;  // raw logits [V, T]
         },
         logits);
-
     assert(ok && "ctc_decoder graph failed");
     (void)ok;
 
-    // Post-mask: for IndicConformer, restrict to target language tokens.
+    // Language mask + softmax in C++ on the raw logits.
+    // We mask BEFORE softmax so the partition function only sees target + blank.
+    const float neg_inf = -1e12f;
+
     if (restrict_to_lang) {
-        const int blank_id = ml_.config().blank_id;
-        const int vocab_size = ml_.config().vocab_size;  // actual vocab (blank is separate)
-        const float neg_inf = -1e12f;
+        const auto& cfg = ml_.config();
+        const int lang_off = cfg.lang_offset(lang_idx);
+        const int lang_tpl = cfg.lang_tokens(lang_idx);
+        const int vocab_size = cfg.lang_vocab_size();
         for (int t = 0; t < T; ++t) {
-            const int offset = t * V;
-            // Mask to negative infinity for all tokens not in target language.
-            // Keep tokens in [lang*256 .. lang*256+255] (vocab) plus blank (position 5632).
+            float* row = logits.data() + (size_t)t * V;
             for (int v = 0; v < vocab_size; ++v) {
-                const bool in_lang = (v >= lang_idx * tokens_per_lang && v < (lang_idx + 1) * tokens_per_lang);
-                if (!in_lang) {
-                    logits[offset + v] = neg_inf;
-                }
+                const bool in_lang = (v >= lang_off && v < lang_off + lang_tpl);
+                if (!in_lang) row[v] = neg_inf;
             }
-            // Also mask the blank position (v == vocab_size) if it's not the global blank
-            // In IndicConformer, blank is a single global token at vocab_size
+            // row[V-1] = blank is always kept (it's > vocab_size-1)
         }
+    }
+
+    // In-place: log_softmax(row)
+    for (int t = 0; t < T; ++t) {
+        float* row = logits.data() + (size_t)t * V;
+        // max for numerical stability
+        float mx = row[0];
+        for (int v = 1; v < V; ++v)
+            if (row[v] > mx) mx = row[v];
+        double sum = 0.0;
+        for (int v = 0; v < V; ++v)
+            sum += std::exp((double)(row[v] - mx));
+        double logsum = mx + std::log(sum);
+        for (int v = 0; v < V; ++v)
+            row[v] = (float)((double)row[v] - logsum);
     }
 }
 

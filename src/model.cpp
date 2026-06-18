@@ -30,6 +30,21 @@ namespace pk {
 namespace {
 // Returns true when the arch string indicates a TDT/RNNT transducer head should
 // be used by default (NeMo's cur_decoder='rnnt' for hybrid models).
+// Returns false if the language index doesn't have an RNNT joint output (e.g.
+// English in a multilingual model that only has CTC head for that language).
+static bool effective_use_tdt(bool use_tdt, int lang_idx,
+                              const ParakeetConfig& cfg,
+                              const ModelLoader& loader) {
+    if (!use_tdt) return false;
+    if (lang_idx < 0 || cfg.num_languages == 0) return true;
+    // Check per-language joint output exists
+    if (lang_idx < (int)cfg.language_keys.size()) {
+        std::string proj_w = "joint.joint_net.2."
+                           + cfg.language_keys[lang_idx] + ".weight";
+        if (!loader.tensor(proj_w)) return false;
+    }
+    return true;
+}
 bool arch_prefers_tdt(const std::string& arch) {
     return arch == "tdt"
         || arch == "hybrid_tdt_ctc"
@@ -63,15 +78,16 @@ static int default_lid_lang(const std::vector<std::string>& language_keys) {
 // frames. Returns the language index with the highest total probability mass.
 static int detect_lang_from_logits(const float* logits, int T, int V,
                                    const pk::ParakeetConfig& cfg) {
-    const int tokens_per_lang = 256;
     const int num_langs = (int)cfg.language_keys.size();
-    const int vocab_size = (int)cfg.vocab_size;
+    const int vocab_size = (int)cfg.lang_vocab_size();
     std::vector<double> scores(num_langs, 0.0);
     for (int t = 0; t < T; ++t) {
         for (int l = 0; l < num_langs; ++l) {
             double block = 0.0;
-            for (int k = 0; k < tokens_per_lang; ++k) {
-                const int v = l * tokens_per_lang + k;
+            const int tpl = cfg.lang_tokens(l);
+            const int off = cfg.lang_offset(l);
+            for (int k = 0; k < tpl; ++k) {
+                const int v = off + k;
                 if (v < vocab_size)
                     block += std::exp((double)logits[(size_t)t * V + v]);
             }
@@ -85,13 +101,14 @@ static int detect_lang_from_logits(const float* logits, int T, int V,
 // Mirrors the post-mask loop in CTCDecoder::forward().
 static void apply_language_mask(std::vector<float>& logits, int T, int V,
                                 int lang_idx, const pk::ParakeetConfig& cfg) {
-    const int tokens_per_lang = 256;
-    const int vocab_size = (int)cfg.vocab_size;
+    const int vocab_size = (int)cfg.lang_vocab_size();
+    const int lang_off = cfg.lang_offset(lang_idx);
+    const int lang_tpl = cfg.lang_tokens(lang_idx);
     const float neg_inf = -1e12f;
     for (int t = 0; t < T; ++t) {
         const size_t offset = (size_t)t * V;
         for (int v = 0; v < vocab_size; ++v) {
-            const bool in_lang = (v >= lang_idx * tokens_per_lang && v < (lang_idx + 1) * tokens_per_lang);
+            const bool in_lang = (v >= lang_off && v < lang_off + lang_tpl);
             if (!in_lang) logits[offset + v] = neg_inf;
         }
     }
@@ -152,17 +169,18 @@ static void maybe_apply_prompt(const ModelLoader& loader, std::vector<float>& en
 }
 
 // Map local (per-language) token ID to global vocabulary ID for IndicConformer.
-// Per-language joint head: positions 0..255 = 256 SentencePiece tokens (SP id 0
-// = <unk>, SP ids 1..255 = real), position 256 = blank (already filtered out).
-// Global vocabulary: 22 languages x 256 tokens, with
-// [lang*256 .. lang*256+255] per language (pos 0 = <unk>).
-// Mapping: local k (0..255) -> global lang*256 + k.
-static int indic_map_token(int local_id, int lang_idx, int num_languages, int blank_id) {
+// Per-language joint head: positions 0..tokens_per_lang-1 = SentencePiece tokens
+// (SP id 0 = <unk>, SP ids 1.. = real), position tokens_per_lang = blank.
+// Global vocabulary: per-language blocks of uniform or variable size.
+// Mapping: local k -> global lang_offset(lang) + k.
+static int indic_map_token(int local_id, int lang_idx,
+                           const pk::ParakeetConfig& cfg, int blank_id) {
     if (local_id < 0) return blank_id;
-    const int tokens_per_lang = 256;
-    if (local_id >= tokens_per_lang) return blank_id;  // 256 is blank
-    int global = lang_idx * tokens_per_lang + local_id;
-    if (global >= blank_id) global = blank_id - 1;
+    const int tpl = cfg.lang_tokens(lang_idx);
+    if (local_id >= tpl) return blank_id;
+    int global = cfg.lang_offset(lang_idx) + local_id;
+    const int total = cfg.lang_vocab_size();
+    if (global >= total) global = total - 1;
     return global;
 }
 
@@ -175,6 +193,9 @@ static std::string decode_enc_out(const ModelLoader& loader,
                                   int d_model, int Tout, bool use_tdt,
                                   int lang_idx = -1) {
     const ParakeetConfig& cfg = loader.config();
+    // Fall back to CTC when RNNT joint output missing for this language
+    use_tdt = effective_use_tdt(use_tdt, lang_idx, cfg, loader);
+
     if (use_tdt) {
         std::vector<float> enc_row((size_t)Tout * d_model);
         for (int t = 0; t < Tout; ++t)
@@ -196,7 +217,7 @@ static std::string decode_enc_out(const ModelLoader& loader,
         if (lang_idx >= 0 && cfg.num_languages > 0) {
             for (int32_t& id : ids) {
                 id = indic_map_token((int)id, lang_idx,
-                                     (int)cfg.num_languages, (int)cfg.blank_id);
+                                     cfg, (int)cfg.blank_id);
             }
         }
         return detokenize(loader.tokenizer_pieces(), ids);
@@ -388,8 +409,10 @@ std::vector<std::string> Model::transcribe_16k_batch(
 
     // 3. Decode (each enc_out is [d_model, valid_Tout[b]]).
     const int lang_idx = resolve_language_index(target_lang);
+    // Fall back to CTC when RNNT joint output missing for this language
+    const bool can_tdt = effective_use_tdt(use_tdt, lang_idx, cfg, loader_);
     std::vector<std::string> outs(mb.B);
-    if (use_tdt) {
+    if (can_tdt) {
         // Batched transducer (TDT/RNNT) greedy decode: build per-item row-major
         // [T, d_model] from the channels-first [d_model, T] encoder outputs.
         std::vector<std::vector<float>> encs;
@@ -407,7 +430,7 @@ std::vector<std::string> Model::transcribe_16k_batch(
             if (lang_idx >= 0 && cfg.num_languages > 0) {
                 for (int32_t& id : ids[b])
                     id = indic_map_token((int)id, lang_idx,
-                                         (int)cfg.num_languages, (int)cfg.blank_id);
+                                         cfg, (int)cfg.blank_id);
             }
             outs[b] = detokenize(loader_.tokenizer_pieces(), ids[b]);
         }
@@ -440,6 +463,8 @@ static Transcription decode_enc_out_with_timestamps(
         int d_model, int Tout, bool use_tdt, float frame_sec,
         int lang_idx = -1) {
     const ParakeetConfig& cfg = loader.config();
+    // Fall back to CTC when RNNT joint output missing for this language
+    use_tdt = effective_use_tdt(use_tdt, lang_idx, cfg, loader);
     Transcription result;
     std::vector<TokenInfo> toks;
     if (use_tdt) {
@@ -461,7 +486,7 @@ static Transcription decode_enc_out_with_timestamps(
         if (lang_idx >= 0 && cfg.num_languages > 0) {
             for (TokenInfo& ti : toks)
                 ti.id = indic_map_token((int)ti.id, lang_idx,
-                                        (int)cfg.num_languages, (int)cfg.blank_id);
+                                        cfg, (int)cfg.blank_id);
         }
     } else {
         CTCDecoder ctc(loader);
@@ -588,8 +613,10 @@ std::vector<Transcription> Model::transcribe_16k_batch_with_timestamps(
     for (int b = 0; b < mb.B; ++b)
         maybe_apply_prompt(loader_, enc_outs[b], d_model, valid_Tout[b], prompt_index);
 
+    // Fall back to CTC when RNNT joint output missing for this language
+    const bool can_tdt = effective_use_tdt(use_tdt, lang_idx, cfg, loader_);
     std::vector<Transcription> outs(mb.B);
-    if (use_tdt) {
+    if (can_tdt) {
         // Batched transducer (TDT/RNNT) greedy decode with timestamps. Build
         // per-item row-major [T, d_model] from channels-first [d_model, T].
         std::vector<std::vector<float>> encs;
@@ -610,7 +637,7 @@ std::vector<Transcription> Model::transcribe_16k_batch_with_timestamps(
             if (lang_idx >= 0 && cfg.num_languages > 0) {
                 for (TokenInfo& ti : toks[b])
                     ti.id = indic_map_token((int)ti.id, lang_idx,
-                                            (int)cfg.num_languages, (int)cfg.blank_id);
+                                            cfg, (int)cfg.blank_id);
             }
             Transcription& result = outs[b];
             result.text   = detokenize(loader_.tokenizer_pieces(), ids[b]);

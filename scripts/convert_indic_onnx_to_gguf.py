@@ -182,6 +182,15 @@ def main():
                     help="Valid output frames per chunk (default: 4)")
     ap.add_argument("--last-channel-cache", type=int, default=70,
                     help="Attention K/V cache length in frames (default: 70)")
+    ap.add_argument("--tokens-per-lang", type=int, nargs="*", default=None,
+                    help="Tokens per language (e.g. 256 256 ... 1024 for English). "
+                         "Must match number of languages. Default: 256 for all.")
+    ap.add_argument("--ctc-weight-npy", default=None,
+                    help="Load CTC weight from .npy file instead of ONNX decoder")
+    ap.add_argument("--ctc-bias-npy", default=None,
+                    help="Load CTC bias from .npy file instead of ONNX decoder")
+    ap.add_argument("--en-tokenizer-model", default=None,
+                    help="SentencePiece .model for English tokens (required when any token count > 256)")
     args = ap.parse_args()
 
     # Copy assets to temp dir
@@ -361,26 +370,35 @@ def main():
     # ======================================================================
     # CTC Decoder
     # ======================================================================
-    print("Loading ctc_decoder.onnx...", flush=True)
-    ctc_model = load_onnx(os.path.join(ASSETS, "ctc_decoder.onnx"))
-    ctc_init = load_init_map(ctc_model)
-    for name, arr in ctc_init.items():
-        if name.startswith("onnx::MatMul"):
-            # MatMul weight W in ONNX is stored transposed: W.T gives correct shape
-            sd['ctc_decoder.decoder_layers.0.weight'] = arr.T
-        elif name == 'bias' or name == 'decoder_layers.0.bias':
-            sd['ctc_decoder.decoder_layers.0.bias'] = arr
-    # Also check Conv weight (1x1 conv acting as linear)
-    for node in ctc_model.graph.node:
-        if node.op_type == "Conv" and len(node.input) >= 2:
-            wname = node.input[1]
-            if wname in ctc_init:
-                w = ctc_init[wname]
-                if w.ndim == 3 and w.shape[2] == 1:
-                    # ONNX Conv1D [out_channels=5633, in_channels=1024, 1]
-                    # In ggml, ne=[1, 1024, 5633] is what nemo has.
-                    # numpy shape (5633, 1024, 1) -> ggml_ne = [1, 1024, 5633] ✓
-                    sd['ctc_decoder.decoder_layers.0.weight'] = w
+    if args.ctc_weight_npy and args.ctc_bias_npy:
+        print(f"Loading CTC head from npy: {args.ctc_weight_npy}, {args.ctc_bias_npy}", flush=True)
+        w = np.load(args.ctc_weight_npy)  # [V_new, d_model]
+        b = np.load(args.ctc_bias_npy)    # [V_new]
+        # Need same storage layout as ONNX Conv1D: [out, in, 1]
+        sd['ctc_decoder.decoder_layers.0.weight'] = w[:, :, np.newaxis]
+        sd['ctc_decoder.decoder_layers.0.bias'] = b
+        print(f"  CTC head: {w.shape} weight, {b.shape} bias")
+    else:
+        print("Loading ctc_decoder.onnx...", flush=True)
+        ctc_model = load_onnx(os.path.join(ASSETS, "ctc_decoder.onnx"))
+        ctc_init = load_init_map(ctc_model)
+        for name, arr in ctc_init.items():
+            if name.startswith("onnx::MatMul"):
+                # MatMul weight W in ONNX is stored transposed: W.T gives correct shape
+                sd['ctc_decoder.decoder_layers.0.weight'] = arr.T
+            elif name == 'bias' or name == 'decoder_layers.0.bias':
+                sd['ctc_decoder.decoder_layers.0.bias'] = arr
+        # Also check Conv weight (1x1 conv acting as linear)
+        for node in ctc_model.graph.node:
+            if node.op_type == "Conv" and len(node.input) >= 2:
+                wname = node.input[1]
+                if wname in ctc_init:
+                    w = ctc_init[wname]
+                    if w.ndim == 3 and w.shape[2] == 1:
+                        # ONNX Conv1D [out_channels=5633, in_channels=1024, 1]
+                        # In ggml, ne=[1, 1024, 5633] is what nemo has.
+                        # numpy shape (5633, 1024, 1) -> ggml_ne = [1, 1024, 5633] ✓
+                        sd['ctc_decoder.decoder_layers.0.weight'] = w
 
     # ======================================================================
     # Joint encoder
@@ -512,10 +530,33 @@ def main():
 
 
 
+    # Determine tokens per language
+    tpl_list = args.tokens_per_lang  # None or list of ints
+    if tpl_list is None:
+        # Uniform 256 per language (backward compatible)
+        tpl_list = [256] * len(lang_keys)
+    elif len(tpl_list) > len(lang_keys):
+        # Extra entries beyond lang_keys are new languages (e.g. English).
+        # Map them to placeholder lang keys "en", "extra2", etc.
+        extra_keys = []
+        extra_idx = 0
+        for i in range(len(lang_keys), len(tpl_list)):
+            extra_keys.append("en" if i == len(lang_keys) else f"extra{i - len(lang_keys)}")
+        lang_keys = lang_keys + extra_keys
+    elif len(tpl_list) < len(lang_keys):
+        ap.error(f"--tokens-per-lang has {len(tpl_list)} values but there are {len(lang_keys)} languages")
+    print(f"  Effective lang keys ({len(lang_keys)}): {', '.join(lang_keys)}")
+    print(f"  Effective tokens per lang: {tpl_list}")
+    # The GGUF writer only accepts uint32 arrays via add_array with int32 data,
+    # but we store as int32 for compatibility with kv_i32_arr in the C++ loader.
+    tokens_per_lang_meta = [int(v) for v in tpl_list]  # int32-compatible
+
+    # Compute total vocab size from per-language token counts
+    vocab_size = sum(tpl_list)
+
     # ======================================================================
     # Write GGUF
     # ======================================================================
-    vocab_size = 5632
 
     print("Writing GGUF...", flush=True)
     writer = gguf.GGUFWriter(args.output, "parakeet")
@@ -609,23 +650,47 @@ def main():
 
     writer.add_uint32("indic.num_languages", len(lang_keys))
     writer.add_array("indic.language_keys", lang_keys)
+    # Always write per-language token counts (even if uniform) so the C++ side
+    # can read them when present, falling back to uniform 256 when absent.
+    writer.add_array("indic.tokens_per_lang_array", tokens_per_lang_meta)
     if lang_keys:
         first_key = f'joint.joint_net.2.{lang_keys[0]}.weight'
         if first_key in sd:
             writer.add_uint32("indic.joint.num_output_classes", sd[first_key].shape[0])
 
-    # Tokenizer from vocab.json
+    # Tokenizer pieces
+    # Indict languages come from vocab.json (257 per lang, we take 256).
+    # English (or any extra language) comes from SentencePiece model.
     vocab_path = os.path.join(ASSETS, "vocab.json")
     if os.path.exists(vocab_path):
         with open(vocab_path) as f:
-            vocab = json.load(f)
-        # Each language has 257 tokens: [<unk>, ...255 tokens..., '|']
-        # Combined vocab = first 256 tokens from each language (drop '|')
+            raw_vocab = json.load(f)
         pieces = []
-        for lang, tokens in vocab.items():
-            pieces.extend(tokens[:256])
-        # vocab_size = 5632, so we have exactly the right number
-        assert len(pieces) == vocab_size, f"Expected {vocab_size} tokens, got {len(pieces)}"
+        if args.en_tokenizer_model:
+            import sentencepiece as spm
+            sp = spm.SentencePieceProcessor()
+            sp.load(args.en_tokenizer_model)
+        for li, lang in enumerate(lang_keys):
+            n = tpl_list[li]
+            if lang in raw_vocab:
+                # Language from vocab.json (257 entries: [<unk>, 255 tokens, '|'])
+                lang_tokens = raw_vocab[lang]
+                if n <= len(lang_tokens):
+                    pieces.extend(lang_tokens[:n])
+                else:
+                    # Need more than available: prefer SentencePiece if 'en', else fill with <extra_>
+                    if args.en_tokenizer_model and lang == 'en':
+                        pieces.extend([sp.id_to_piece(i) for i in range(n)])
+                    else:
+                        pieces.extend(lang_tokens[:len(lang_tokens) - 1])
+                        for extra in range(n - (len(lang_tokens) - 1)):
+                            pieces.append(f"<extra_{lang}_{extra}>")
+            elif args.en_tokenizer_model and lang == 'en':
+                # New language not in vocab.json (e.g. English)
+                pieces.extend([sp.id_to_piece(i) for i in range(n)])
+            else:
+                pieces.extend([f"<{lang}_{i}>" for i in range(n)])
+        assert len(pieces) == vocab_size, f"Expected {vocab_size} tokens, got {len(pieces)} (lang_keys={len(lang_keys)}, tpl={tpl_list})"
     else:
         print(f"Warning: {vocab_path} not found, using dummy tokenizer", flush=True)
         pieces = [f"<token_{i}>" for i in range(vocab_size)]
