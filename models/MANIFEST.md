@@ -112,3 +112,10 @@ WER (word error rate) is measured against the NeMo reference on
   compression ratios; exact sizes will be populated after conversion.
 - Q4_K WER for models other than the 110m anchor has not yet been measured (the 110m
   measured WER 0.0 — see `docs/quantization.md`).
+
+### `ai4bharat/indic-conformer-600m-multilingual` — IndicConformer 600M, 22 languages
+
+| Variant | HF repo | Approx size | WER (CTC) EN | Validated | Notes |
+|---|---|---:|---:|---|---|
+| F16 + EN CTC | `mudler/parakeet.cpp-indic-conformer-600m-en` | ~2.4 GB | **0.58** (FLEURS EN) | partial | English head trained on FLEURS EN + LibriSpeech |
+| Q8_0 + EN CTC | `mudler/parakeet.cpp-indic-conformer-600m-en-q8_0` | ~1.6 GB | TBD | — | Pending full-data training |
